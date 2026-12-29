@@ -69,4 +69,4 @@ In the first line, `missing` is the number of missing routes and `toolate` the n
 
 ## License
 
-[BSD 2-Clause](https://opensource.org/license/bsd-2-clause). The full text is in the header of the script.
+BSD 2-Clause, Copyright (c) 2024-2026 dsb IT-Services GmbH. The full text is in the header of the script.
