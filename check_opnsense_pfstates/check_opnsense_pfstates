@@ -1,0 +1,189 @@
+#!/usr/local/bin/php
+<?php
+/*
+                                  .
+                             .    |    .
+                              \   |   /
+                          '.   \  '  /   .'
+                            '. .'```'. .'
+<>.....................:::::::`.......`:::::::....................<>
+<>:    _           _   _ _   ___  ___ _  _                       :<>
+<>: __| |_  ___ __| |_| | | / _ \| _ \ \| |___ ___ _ _  ___ ___  :<>
+<>:/ _| ' \/ -_) _| / /_  _| (_) |  _/ .` (_-</ -_) ' \(_-</ -_) :<>
+<>:\__|_||_\___\__|_\_\ |_| \___/|_| |_|\_/__/\___|_||_/__/\___| :<>
+<>:                                                              :<>
+<>:                            pf states                         :<>
+<>:..............................................................:<> jgs
+<><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><>
+
+
+A OPNsense PF States Check.
+
+2024-11-xx, Steffen: Init...
+2026-12-29, Steffen: Check limits of types without any state, UNKNOWN on invalid
+                     arguments or if pfctl fails, fix PHP warnings
+
+
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2024-2026 dsb IT-Services GmbH
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+*/
+
+
+// checkExit
+function checkExit($exitcode, $msg, $additional = []) {
+   print $msg . "\n";
+   if($additional) print implode("\n", $additional) . "\n";
+   exit($exitcode);
+}
+
+
+// prints help message
+function printHelp() {
+   echo <<<EOF
+
+check_opnsense_pfstates - OPNsense pfctl State Table Monitoring Plugin
+
+   -h|--help
+      show this message
+
+   -wTYPE:MIN:MAX
+      you can set limits for TYPE of state table entries to be between MIN and
+      MAX. You can omit TYPE and MIN. If you omit TYPE the limit is for the sum
+      of all state table entries. See examples below.
+
+   -c...
+      see warning -w, it is the same for critical
+
+Examples
+
+-w100 -wFIN_WAIT_2:FIN_WAIT_2:100:200 -cSINGLE:MULTIPLE:100
+
+
+EOF;
+   exit(3);
+}
+
+
+// checks a limit
+function checkLimit($key, $val, $limits, &$exitcode) {
+   $result = '';
+   foreach(['w', 'c'] as $type) {
+      // no limit? just skip
+      if(!isset($limits[$type][$key])) continue;
+      [$min, $max] = $limits[$type][$key];
+
+      // check if outside of range and set warning or critical
+      if($val < $min || $val > $max) {
+         $result = $type == 'w' ? ' WARNING' : ' CRITICAL';
+         $exitcode = max($exitcode, $type == 'w' ? 1 : 2);
+      }
+   }
+   return $result;
+}
+
+
+// parse args
+$limits = ['w' => [], 'c' => []];
+foreach(array_slice($argv, 1) as $arg) {
+   if($arg == '-h' || $arg == '--help') printHelp();
+   if(!preg_match('/^-([wc])(?:([^:]+:[^:]+):)?(?:(\d+):)?(\d+)$/', $arg, $matches)) {
+      checkExit(3, sprintf('UNKNOWN invalid argument "%s", see --help', $arg));
+   }
+   $key = $matches[2] != '' ? $matches[2] : 'total';
+   $min = (int)$matches[3]; // 0 if omitted
+   $max = (int)$matches[4];
+   if($min > $max) {
+      checkExit(3, sprintf('UNKNOWN MIN is greater than MAX in "%s"', $arg));
+   }
+   $limits[$matches[1]][$key] = [$min, $max];
+}
+
+
+// read states
+$states = [
+   'count' => 0,
+   'proto' => [
+      'tcp' => 0,
+      'udp' => 0,
+      'icmp' => 0,
+      'esp' => 0,
+      '_' => 0 // other
+   ],
+   'state' => []
+];
+$ph = popen('pfctl -ss', 'r');
+while(($line = fgets($ph)) !== false) {
+   $parts = preg_split('/\s+/', trim($line));
+   if(count($parts) < 3) continue;
+   $states['count']++;
+   // proto
+   $proto = isset($states['proto'][$parts[1]]) ? $parts[1] : '_';
+   $states['proto'][$proto]++;
+   // state
+   $state = array_pop($parts);
+   $states['state'][$state] = ($states['state'][$state] ?? 0) + 1;
+}
+if(pclose($ph) !== 0) checkExit(3, 'UNKNOWN "pfctl -ss" failed');
+
+
+// types with a limit but without any state have to be checked too
+foreach(array_keys($limits['w'] + $limits['c']) as $key) {
+   if($key != 'total') $states['state'][$key] ??= 0;
+}
+ksort($states['state']);
+
+
+// check limits
+$exitcode = 0;
+$additional = ['    total=' . $states['count'] . checkLimit('total', $states['count'], $limits, $exitcode)];
+foreach($states['state'] as $key => $count) {
+   $additional[] = '    ' . $key . '=' . $count . checkLimit($key, $count, $limits, $exitcode);
+}
+
+
+// exit
+$perfLine = sprintf(
+   'total=%d tcp=%d udp=%d icmp=%d esp=%d other=%d established=%d',
+   $states['count'],
+   $states['proto']['tcp'],
+   $states['proto']['udp'],
+   $states['proto']['icmp'],
+   $states['proto']['esp'],
+   $states['proto']['_'],
+   $states['state']['ESTABLISHED:ESTABLISHED'] ?? 0
+);
+checkExit(
+   $exitcode,
+   sprintf(
+      '%s pf states %s | %s',
+      ['OK', 'WARNING', 'CRITICAL'][$exitcode],
+      $perfLine,
+      $perfLine
+   ),
+   $additional
+);
