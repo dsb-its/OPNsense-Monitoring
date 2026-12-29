@@ -1,0 +1,362 @@
+#!/usr/local/bin/php
+<?php
+/*
+                                  .
+                             .    |    .
+                              \   |   /
+                          '.   \  '  /   .'
+                            '. .'```'. .'
+<>.....................:::::::`.......`:::::::....................<>
+<>:    _           _   _ _   ___  ___ _  _                       :<>
+<>: __| |_  ___ __| |_| | | / _ \| _ \ \| |___ ___ _ _  ___ ___  :<>
+<>:/ _| ' \/ -_) _| / /_  _| (_) |  _/ .` (_-</ -_) ' \(_-</ -_) :<>
+<>:\__|_||_\___\__|_\_\ |_| \___/|_| |_|\_/__/\___|_||_/__/\___| :<>
+<>:                                                              :<>
+<>:                            WireGuard                         :<>
+<>:..............................................................:<> jgs
+<><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><>
+
+
+A OPNsense WireGuard Check. Reads the config.xml, looks for WireGuard
+configurations and checks all needed routing entries.
+
+2024-10-xx, Steffen: Init...
+2024-11-11, Steffen: Added pattern matching of wg instance names
+2026-12-29, Steffen: Read config.xml with lock and retries, normalize routes,
+                     report enabled peers unknown to wg, fix exit codes and
+                     crashes on missing routes/peers, handle /0 routes, UNKNOWN
+                     if --matches has no hit
+
+
+SPDX-License-Identifier: BSD-2-Clause
+
+Copyright (c) 2024-2026 Steffen Schoch
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+*/
+
+
+// checkExit
+function checkExit($exitcode, $msg, $additional = []) {
+   print $msg . "\n";
+   if($additional) print implode("\n", $additional) . "\n";
+   exit($exitcode);
+}
+
+
+// run a command and return its output lines, exits with UNKNOWN on failure
+function runCommand($cmd) {
+   exec($cmd, $lines, $rc);
+   if($rc !== 0) checkExit(3, sprintf('UNKNOWN "%s" failed with exit code %d', $cmd, $rc));
+   return $lines;
+}
+
+
+// normalize an ipv4 or ipv6 address or network, so that different notations of
+// the same network are comparable (10.0.0.5/24 => 10.0.0.0/24). Addresses
+// without a netmask are host addresses. Returns false if invalid.
+function normalizeCidr($cidr) {
+   $parts = explode('/', trim($cidr));
+   if(count($parts) > 2) return false;
+
+   // remove ipv6 scope (fe80::%wg0/64)
+   $ip = preg_replace('/%.*$/', '', $parts[0]);
+   if(!filter_var($ip, FILTER_VALIDATE_IP)) return false;
+   $bin = inet_pton($ip);
+   $maxBits = strlen($bin) * 8;
+
+   $bits = $parts[1] ?? (string)$maxBits;
+   if(!preg_match('/^\d+$/', $bits) || (int)$bits > $maxBits) return false;
+   $bits = (int)$bits;
+
+   // clear all host bits
+   for($i = 0; $i < strlen($bin); $i++) {
+      $keep = max(0, min(8, $bits - $i * 8));
+      $bin[$i] = chr(ord($bin[$i]) & (0xff << (8 - $keep)) & 0xff);
+   }
+   return inet_ntop($bin) . '/' . $bits;
+}
+
+
+// get the routes OPNsense sets for a tunnel address - a /0 is never routed
+// directly, but split into two /1 routes (see wg-service-control.php)
+function expectedRoutes($cidr) {
+   $route = normalizeCidr($cidr);
+   if($route === '0.0.0.0/0') return ['0.0.0.0/1', '128.0.0.0/1'];
+   if($route === '::/0') return ['::/1', '8000::/1'];
+   return [$route];
+}
+
+
+// split a comma separated list, without empty entries
+function splitList($list) {
+   return array_values(array_filter(array_map('trim', explode(',', (string)$list)), 'strlen'));
+}
+
+
+// load config.xml - OPNsense may be writing it right now, so respect its lock
+// and retry (after a random delay) if the file is locked, empty or incomplete
+function loadConfig($file, $tries = 10, $waitMs = 300) {
+   libxml_use_internal_errors(true);
+   for($i = 0; $i < $tries; $i++) {
+      if($i > 0) usleep(random_int(intdiv($waitMs, 2), $waitMs * 3 / 2) * 1000);
+      $fh = @fopen($file, 'r');
+      if(!$fh) continue;
+      $xml = false;
+      if(flock($fh, LOCK_SH | LOCK_NB)) {
+         $xml = stream_get_contents($fh);
+         flock($fh, LOCK_UN);
+      }
+      fclose($fh);
+      if(!$xml) continue;
+      $cnf = simplexml_load_string($xml);
+      if($cnf !== false) return $cnf;
+      libxml_clear_errors();
+   }
+   return false;
+}
+
+
+// parse arguments
+$opts = [
+   'handshake' => '600',
+   'matches' => ''
+];
+foreach(array_slice($argv, 1) as $arg) {
+   if(preg_match('/^--?([^=]+)(=(.*))?$/', $arg, $matches)) {
+      $opts[$matches[1]] = $matches[3] ?? true;
+   } else {
+      $opts[$arg] = $arg;
+   }
+}
+
+
+// show help message
+if(isset($opts['h']) || isset($opts['help'])) {
+   print <<<EOF
+
+check_opnsense_wireguard - OPNsense WireGuard Monitoring Plugin
+
+   -h|--help
+      show this message
+
+   --handshake=<seconds> (default=600)
+      set critical if last handshake is <seconds> ago or more
+
+   --matches=<string>
+      only for instances which name is beginning with <string>, unknown if
+      there is no such instance
+
+   --short
+      print only short summary
+
+
+EOF;
+   exit(3);
+}
+
+
+// validate arguments
+if(!is_string($opts['handshake']) || !preg_match('/^\d+$/', $opts['handshake'])) {
+   checkExit(3, 'UNKNOWN --handshake needs a number of seconds');
+}
+if(!is_string($opts['matches'])) {
+   checkExit(3, 'UNKNOWN --matches needs a string');
+}
+$maxDelay = (int)$opts['handshake'];
+$short = isset($opts['short']);
+
+
+// some preparations
+$additionalText = [];
+$status = 0;
+$stats = [
+   'enabledinstances' => 0,
+   'enabledpeers' => 0,
+   'routes' => 0,
+   'missing' => 0,
+   'toolate' => 0
+];
+
+// check if CARP is running - only on MASTER needed
+$carpMaster = null; // null = no carp, true carp master, false carp not master
+foreach(runCommand('ifconfig') as $line) {
+   if(!preg_match('/carp: (\S+)/', $line, $matches)) continue;
+   if($carpMaster === null) $carpMaster = true;
+   if($matches[1] != 'MASTER') $carpMaster = false;
+}
+if($carpMaster === false) checkExit(0, 'OK CARP not in MASTER state');
+
+// get local routing table (Destination, Gateway, Flags, Netif, Expire)
+$routingTable = [];
+foreach(runCommand('netstat -nr') as $line) {
+   $parts = preg_split('/\s+/', trim($line));
+   if(count($parts) < 4) continue;
+   $route = normalizeCidr($parts[0]);
+   if($route !== false) $routingTable[$parts[3]][] = $route;
+}
+
+// get wg latest handshakes (0 = no handshake yet)
+$wgHandshakes = [];
+foreach(runCommand('wg show all latest-handshakes') as $line) {
+   $parts = explode("\t", trim($line));
+   if(count($parts) != 3) continue;
+   $wgHandshakes[$parts[0]][$parts[1]] = (int)$parts[2];
+}
+$now = time();
+
+// read config
+$cnf = loadConfig('/conf/config.xml');
+if($cnf === false) checkExit(3, 'UNKNOWN could not read /conf/config.xml');
+$cnfWg = $cnf->xpath('./OPNsense/wireguard')[0] ?? null;
+if($cnfWg === null) checkExit(3, 'UNKNOWN no wireguard section in config');
+
+// check if enabled
+if((string)$cnfWg->general->enabled !== '1') {
+   // should be enabled - so why do you want to run that check if wireguard is
+   // disabled?
+   checkExit(3, 'UNKNOWN wireguard not enabled in config');
+}
+
+// get all peers by uuid
+$peers = [];
+foreach($cnfWg->xpath('./client/clients/client') as $client) {
+   $peers[(string)$client['uuid']] = $client;
+}
+
+// get servers
+$matchedInstances = 0;
+foreach($cnfWg->xpath('./server/servers/server') as $server) {
+   // only if instance name matches search pattern
+   $wgName = (string)$server->name;
+   if(!str_starts_with($wgName, $opts['matches'])) continue;
+   $matchedInstances++;
+
+   // some preparations
+   $wgInstance = 'wg' . $server->instance;
+   $wgEnabled = (int)$server->enabled;
+   $wgPeers = splitList($server->peers);
+   $wgDisableRoutes = (int)$server->disableroutes;
+
+   // first line of additional status is just for information
+   $additionalText[] = sprintf(
+      'name=%s instance=%s enabled=%d peers=%d disableroutes=%d',
+      $wgName,
+      $wgInstance,
+      $wgEnabled,
+      count($wgPeers),
+      $wgDisableRoutes
+   );
+
+   // next if instance not enabled
+   if($wgEnabled != 1) continue;
+   $stats['enabledinstances']++;
+
+   // locally known routes of this instance
+   $localRoutes = array_merge($routingTable['lo0'] ?? [], $routingTable[$wgInstance] ?? []);
+
+   // get peer infos
+   foreach($wgPeers as $uuid) {
+      $peer = $peers[$uuid] ?? null;
+      if($peer === null) {
+         $additionalText[] = sprintf('    peer=%s not found in config', $uuid);
+         continue;
+      }
+      $peerEnabled = (int)$peer->enabled;
+      $peerTunnelAddresses = splitList($peer->tunneladdress);
+      $peerPubkey = (string)$peer->pubkey;
+      $additionalText[] = sprintf(
+         '    peer=%s, enabled=%d tunneladdresses=%d',
+         $peer->name,
+         $peerEnabled,
+         count($peerTunnelAddresses)
+      );
+
+      // next if peer not enabled
+      if($peerEnabled != 1) continue;
+      $stats['enabledpeers']++;
+
+      // check latest handshake - an enabled peer has to be known by wg
+      $latestHandshake = $wgHandshakes[$wgInstance][$peerPubkey] ?? null;
+      if($latestHandshake === null) {
+         $delayStatus = false;
+         $handshakeText = 'latest handshake=none, peer not active in wg';
+      } elseif($latestHandshake === 0) {
+         $delayStatus = false;
+         $handshakeText = 'latest handshake=never';
+      } else {
+         $delay = $now - $latestHandshake;
+         $delayStatus = $delay < $maxDelay;
+         $handshakeText = sprintf(
+            'latest handshake=%s, delay=%d;%d',
+            date('Y-m-d H:i:s', $latestHandshake),
+            $delay,
+            $maxDelay
+         );
+      }
+      if(!$short) {
+         $additionalText[] = sprintf(
+            '        %s status=%s',
+            $handshakeText,
+            $delayStatus ? 'OK' : 'CRITICAL'
+         );
+      }
+      if(!$delayStatus) $stats['toolate']++;
+
+      // check, if every peer route is locally set - only if disableroutes is zero
+      if($wgDisableRoutes != 0) continue;
+      foreach($peerTunnelAddresses as $route) {
+         $stats['routes']++;
+         $routeExists = !array_diff(expectedRoutes($route), $localRoutes);
+         if(!$short) {
+            $additionalText[] = sprintf(
+               '        route=%s exists=%d%s',
+               $route,
+               $routeExists,
+               $routeExists ? '' : ' MISSING'
+            );
+         }
+         if(!$routeExists) $stats['missing']++;
+      }
+   }
+}
+
+// a pattern without any hit is most likely a typo or a renamed instance
+if($opts['matches'] !== '' && $matchedInstances == 0) {
+   checkExit(3, sprintf('UNKNOWN no instance name begins with "%s"', $opts['matches']));
+}
+
+// done - create common status line
+if($stats['missing'] || $stats['toolate']) $status = 2;
+$msg = sprintf(
+   '%s instances=%d peers=%d routes=%d missing=%d toolate=%d',
+   $status ? 'CRITICAL' : 'OK',
+   $stats['enabledinstances'],
+   $stats['enabledpeers'],
+   $stats['routes'],
+   $stats['missing'],
+   $stats['toolate']
+);
+checkExit($status, $msg, $additionalText);
