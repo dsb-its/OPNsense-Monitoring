@@ -6,9 +6,9 @@ Small monitoring plugins for [OPNsense](https://opnsense.org/) firewalls. They r
 
 | Check | What it monitors | Root required |
 | --- | --- | --- |
-| [check_opnsense_wireguard](check_opnsense_wireguard.md) | WireGuard handshakes and routes of all enabled peers | yes |
-| [check_opnsense_carp](check_opnsense_carp.md) | State of all CARP addresses (`MASTER`, `BACKUP`) | no |
-| [check_opnsense_pfstates](check_opnsense_pfstates.md) | Number of pf states, in total and per type, with performance data | yes |
+| check_opnsense_wireguard.md | WireGuard handshakes and routes of all enabled peers | yes |
+| check_opnsense_carp.md | State of all CARP addresses (`MASTER`, `BACKUP`) | no |
+| check_opnsense_pfstates.md | Number of pf states, in total and per type, with performance data | yes |
 
 Each check has its own page with all options, examples and notes.
 
